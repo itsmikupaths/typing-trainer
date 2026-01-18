@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import SentenceDisplay from "./SentenceDisplay";
-import TypingInput from "./TypingInput";
 
 // Define your 4-5 sentences
 const SENTENCE_POOL = [
@@ -26,6 +25,7 @@ export default function TypingApp() {
   const [endTime, setEndTime] = useState<number | null>(null);
   const [totalTyped, setTotalTyped] = useState(0);
   const [errorCount, setErrorCount] = useState(0);
+  const [loading, setLoading] = useState(false);
   const [letterStats, setLetterStats] = useState<Record<string, LetterStat>>(
     {}
   );
@@ -35,6 +35,7 @@ export default function TypingApp() {
     new Set()
   );
   const [wpmHistory, setWpmHistory] = useState<number[]>([]);
+  const [started, setStarted] = useState(false);
 
   const isComplete = input === currentText;
 
@@ -53,94 +54,90 @@ export default function TypingApp() {
       : Math.round(wpmHistory.reduce((a, b) => a + b, 0) / wpmHistory.length);
 
   useEffect(() => {
-    if (!isComplete || endTime) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-    const finalWpm = Math.round(
-      currentText.length / 5 / ((Date.now() - startTime!) / 60000)
-    );
-
-    setEndTime(Date.now());
-
-    const handleNextCycle = async () => {
-      // Store final WPM in history
-      setWpmHistory((prev) => [...prev, finalWpm]);
-
-      // Fetch new cycle text from Gemini API
-      const newText = await fetchNewCycleText();
-      const cycleText = newText.split("\n").join(" ");
-
-      // Small pause
-      await new Promise((r) => setTimeout(r, 1500));
-
-      // Update state for next cycle
-      setCycleCount((c) => c + 1);
-      setCurrentText(cycleText);
-      setInput("");
-      setStartTime(null);
-      setEndTime(null);
-      // setTotalTyped(0);
-      // setErrorCount(0);
-      // setLetterStats({});
-    };
-
-    handleNextCycle();
-  }, [isComplete, endTime]);
-
-  function handleTyping(value: string) {
-    if (!startTime) setStartTime(Date.now());
-
-    const prevLength = input.length;
-    const newLength = value.length;
-
-    // User typed a new character
-    if (newLength > prevLength) {
-      const index = newLength - 1;
-      const typedChar = value[index];
-      const expectedChar = currentText[index];
-
-      setTotalTyped((c) => c + 1);
-
-      // If incorrect → mark this position as a mistake
-      if (typedChar !== expectedChar) {
-        setErrorCount((e) => e + 1);
-
-        setMistakePositions((prev) => {
-          const next = new Set(prev);
-          next.add(index);
-          return next;
-        });
-
-        setLetterStats((prev) => {
-          const stats = prev[expectedChar] || { correct: 0, incorrect: 0 };
-          return {
-            ...prev,
-            [expectedChar]: {
-              correct: stats.correct,
-              incorrect: stats.incorrect + 1,
-            },
-          };
-        });
-      } else {
-        // Correct input
-        // Only count as correct if this position was NOT previously mistaken
-        setLetterStats((prev) => {
-          const stats = prev[expectedChar] || { correct: 0, incorrect: 0 };
-
-          return {
-            ...prev,
-            [expectedChar]: {
-              correct: mistakePositions.has(index)
-                ? stats.correct // correction → do NOT increment
-                : stats.correct + 1,
-              incorrect: stats.incorrect,
-            },
-          };
-        });
+      // ENTER → next cycle (only if complete)
+      if (e.key === "Enter") {
+        if (isComplete) {
+          e.preventDefault();
+          setStarted(false);
+          proceedToNextCycle();
+        }
+        return;
       }
+
+      // Prevent space scrolling
+      if (e.key === " ") e.preventDefault();
+
+      // Backspace
+      if (e.key === "Backspace") {
+        setInput((prev) => prev.slice(0, -1));
+        return;
+      }
+
+      // Only single characters
+      if (e.key.length !== 1) return;
+
+      setInput((prev) => {
+        if (prev.length >= currentText.length) return prev;
+        return prev + e.key;
+      });
+
+      setStarted(true);
     }
 
-    setInput(value);
-  }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [currentText, isComplete]);
+
+  useEffect(() => {
+    if (!startTime && input.length > 0) {
+      setStartTime(Date.now());
+    }
+
+    const index = input.length - 1;
+    if (index < 0) return;
+
+    const typedChar = input[index];
+    const expectedChar = currentText[index];
+
+    setTotalTyped((c) => c + 1);
+
+    if (typedChar !== expectedChar) {
+      setErrorCount((e) => e + 1);
+
+      setMistakePositions((prev) => {
+        const next = new Set(prev);
+        next.add(index);
+        return next;
+      });
+
+      setLetterStats((prev) => {
+        const stats = prev[expectedChar] || { correct: 0, incorrect: 0 };
+        return {
+          ...prev,
+          [expectedChar]: {
+            correct: stats.correct,
+            incorrect: stats.incorrect + 1,
+          },
+        };
+      });
+    } else {
+      setLetterStats((prev) => {
+        const stats = prev[expectedChar] || { correct: 0, incorrect: 0 };
+        return {
+          ...prev,
+          [expectedChar]: {
+            correct: mistakePositions.has(index)
+              ? stats.correct
+              : stats.correct + 1,
+            incorrect: stats.incorrect,
+          },
+        };
+      });
+    }
+  }, [input]);
 
   async function fetchNewCycleText() {
     const prompt = `
@@ -156,6 +153,34 @@ export default function TypingApp() {
 
     const data = await res.json();
     return data.text as string;
+  }
+
+  async function proceedToNextCycle() {
+    if (!startTime) return;
+
+    const finalWpm = Math.round(
+      currentText.length / 5 / ((Date.now() - startTime) / 60000)
+    );
+
+    // Store final WPM
+    setWpmHistory((prev) => [...prev, finalWpm]);
+
+    setLoading(true);
+
+    // Fetch new text
+    const newText = await fetchNewCycleText();
+    const cycleText = newText.split("\n").join(" ");
+    console.log("TEST", cycleText);
+
+    // Reset cycle state
+    setCycleCount((c) => c + 1);
+    setCurrentText(cycleText);
+    setInput("");
+    setStartTime(null);
+    setEndTime(null);
+    setMistakePositions(new Set());
+
+    setLoading(false);
   }
 
   function getLetterAccuracy(stat: LetterStat) {
@@ -191,13 +216,19 @@ export default function TypingApp() {
         </p>
       </div>
 
-      <SentenceDisplay sentence={currentText} input={input} />
+      <SentenceDisplay sentence={currentText} input={input} loading={loading} />
 
-      <TypingInput
-        value={input}
-        sentence={currentText}
-        onChange={handleTyping}
-      />
+      {!started && !loading && (
+        <p className="text-center text-sm text-gray-500">
+          Start typing anywhere ⌨️
+        </p>
+      )}
+
+      {isComplete && !loading && (
+        <p className="text-center text-sm text-gray-500 mt-2">
+          Press <span className="font-semibold">Enter</span> to continue ⏎
+        </p>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mt-8">
         {/* MOST COMMON TYPOS */}
